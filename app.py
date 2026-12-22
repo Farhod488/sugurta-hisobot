@@ -118,7 +118,7 @@ if "report_title" not in st.session_state:
 if "filled_template_bytes" not in st.session_state:
     st.session_state.filled_template_bytes = None
 
-Tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "📊 Kuzatuv va OSAGO (Excel hisobotlar)",
     "📋 Rangli Yig'ma Hisobot",
     "📄 Tushum hisoboti (DOCX / Solishtirish)",
