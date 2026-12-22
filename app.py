@@ -134,9 +134,7 @@ with tab5:
     import kuzatuv
     kuzatuv.main()
 
-with tab4:
-    import osago
-    osago.main()
+
 
 # =========================================================================
 # 1-BO'LIM: KUZATUV VA OSAGO KUNLIK / OYLIK
