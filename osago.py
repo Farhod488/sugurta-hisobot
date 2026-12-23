@@ -156,6 +156,8 @@ def aggregate(raw, dt):
             term = text(p.get('polis_type')).split('-')[0].strip().removesuffix('.0')
             check(term in ('1', '2', '13'), f'polis_type noma’lum: {term!r}')
 
+            if 'premium' in p and 'mukofot_sum' in p:
+                check(number(p['premium'])==number(p['mukofot_sum']), 'premium va mukofot_sum farq qiladi')
             if has_split:
                 a, b, c = [number(p.get(k)) for k in ('100', '80', '20')]
                 check(b == a * D('.8') and a - b - c == AGENT_FEE, 'ulush yoki agent haqi mos emas')
@@ -336,7 +338,7 @@ def login(st):
 
 def main():
     import streamlit as st
-    st.title('OSAGO · Kunlik hisobot')
+    st.title('OSAGO · Kunlik hisobot · v3.1')
     st.caption(f'{PERIOD[0]}-yil {PERIOD[1]:02}-oy • summalar mln so‘mda')
     try:
         if not login(st):
@@ -368,5 +370,31 @@ def main():
         st.error(f'Kutilmagan xato ({type(err).__name__}). Secrets va Excel shablonini tekshiring.')
 
 
-if __name__ == '__main__':
-    main()
+
+def local():
+    import sys
+    from pathlib import Path
+    from tkinter import Tk, filedialog, messagebox
+    root=Tk()
+    root.withdraw()
+    try:
+        def choose(title):
+            return filedialog.askopenfilename(title=title,filetypes=[("Excel","*.xlsx")])
+        base=choose("1. Avvalgi tayyor OSAGO hisoboti")
+        if not base:return
+        raw=choose("2. Yangi majburiy polislar")
+        if not raw:return
+        dt,book,groups,notes=report(Path(base).read_bytes(),Path(raw).read_bytes())
+        messagebox.showinfo('OSAGO v3.1',f'{dt:%d.%m.%Y} • {sum(g[5] for g in groups)} ta polis'+chr(10)+chr(10).join(notes))
+        target=filedialog.asksaveasfilename(initialfile=f'OSAGO_{dt:%d.%m.%Y}.xlsx',defaultextension=".xlsx")
+        if target:
+            with open(target,'xb') as file:file.write(book)
+            messagebox.showinfo('OSAGO','Hisobot saqlandi.')
+    except FileExistsError:messagebox.showerror('OSAGO','Boshqa fayl nomini tanlang.')
+    except Exception as e:messagebox.showerror('OSAGO',str(e))
+    finally:root.destroy()
+
+if __name__=='__main__':
+    import sys
+    if '--local' in sys.argv:local()
+    else:main()
