@@ -1,156 +1,372 @@
 """Streamlit OSAGO. 2026-yil dekabr shabloni."""
 from io import BytesIO
-from datetime import datetime,date,timedelta
-from decimal import Decimal as D, ROUND_HALF_UP
-import re,zipfile,hashlib,hmac
+from datetime import datetime, date, timedelta
+from decimal import Decimal as D, InvalidOperation, ROUND_HALF_UP
+from contextlib import closing
+import re, zipfile, hashlib, hmac, logging, posixpath, time
+import xml.etree.ElementTree as ET
 from openpyxl import load_workbook
 from openpyxl.utils.datetime import to_excel
 
-def check(ok,msg):
-    if not ok: raise ValueError(msg)
+PERIOD = (2026, 12)          # shablon qaysi oy uchun
+AGENT_FEE = 4400
+NAMES = ['GROSS', 'ALFA', 'INSON']
+# Qo'lda tuzatishlar. Har biri ekranda ko'rsatiladi.
+# sana: (polis soni, INSON [jami, mukofot, tashkilot, MBL], yangi tashkilot ulushi)
+OVERRIDES = {
+    date(2026, 12, 20): (952, [75, D('13.8'), D('11.1'), D('2.4')], D('11.0')),
+}
+
+
+def check(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
 
 def number(x):
-    n=D(str(x).replace(',','').strip())
-    check(n.is_finite() and n>=0,'Son xato')
+    """1234 | '1 234,50' | '1,234,000.5' -> Decimal"""
+    t = re.sub(r'\s', '', str(x))
+    if re.fullmatch(r'\d{1,3}(,\d{3})+(\.\d+)?', t):   # minglik vergul
+        t = t.replace(',', '')
+    elif re.fullmatch(r'\d+,\d{1,2}', t):              # o'nlik vergul
+        t = t.replace(',', '.')
+    try:
+        n = D(t)
+    except InvalidOperation:
+        raise ValueError(f'Son xato: {x!r}') from None
+    check(n.is_finite() and n >= 0, f'Son xato: {x!r}')
     return n
 
-def day(x):
-    if isinstance(x,datetime): return x.date()
-    return datetime.strptime(str(x)[:10],'%d.%m.%Y').date()
 
-def report(base,raw):
-    s=load_workbook(BytesIO(base),data_only=True)['Kunlik']
-    prev=day(s['B3'].value)
-    rows=load_workbook(BytesIO(raw),read_only=True,data_only=True).active.values
-    keys=[str(k).strip().removesuffix('.0') for k in next(rows)]
-    check(set('insurance_company deklaratsiya polis_type 100 80 20 policy_seria policy_number request_vaqti'.split())<=set(keys),'Ustunlar mos emas')
-    names=['GROSS','ALFA','INSON']
-    groups=[[0]*9 for _ in names]
-    seen=set()
-    dt=prev+timedelta(days=1)
-    check((dt.year,dt.month)==(2026,12),'Yangi davr uchun mos shablon kerak')
-    for i,row in enumerate(rows,2):
-        if all(x is None for x in row):continue
-        p=dict(zip(keys,row))
+def day(x):
+    if isinstance(x, datetime):
+        return x.date()
+    if isinstance(x, date):
+        return x
+    t = str(x).strip()[:10]
+    for fmt in ('%d.%m.%Y', '%Y-%m-%d'):
         try:
-            assert_day=day(p['request_vaqti'])
-            check(assert_day==dt,'Kutilgan sana '+str(dt))
-            key=tuple(str(p[k] or '').strip().upper() for k in ['policy_seria','policy_number'])
-            check(all(key) and key not in seen,'Polis takrorlangan yoki raqam yo‘q')
-            seen.add(key)
-            name=str(p['insurance_company']).upper().strip(' "“')
-            g=groups[next(j for j,n in enumerate(names) if name.startswith(n))]
-            g[['AT','MB'].index(str(p['deklaratsiya']).strip()[:2])]+=1
-            g[2+['1','2','13'].index(str(p['polis_type']).split('-')[0].strip())]+=1
-            g[5]+=1
-            a,b,c=[number(p[k]) for k in ('100','80','20')]
-            check(b==a*D('.8') and a-b-c==4400,'Ulush yoki agent haqi mos emas')
-            for j,n in enumerate((a,b,c)):g[6+j]+=n
-        except Exception as e: raise ValueError(f'{i}-qatorni tekshiring. {e if isinstance(e,ValueError) else "Format xato"}') from None
-    check(seen,'Polis yo‘q')
+            return datetime.strptime(t, fmt).date()
+        except ValueError:
+            pass
+    raise ValueError(f'Sana xato: {x!r}')
+
+
+def text(x):
+    return '' if x is None else str(x).strip()
+
+
+def open_sheet(base):
+    wb = load_workbook(BytesIO(base), data_only=True)
+    check('Kunlik' in wb.sheetnames, 'Shablonda "Kunlik" varag‘i yo‘q')
+    return wb['Kunlik']
+
+
+def calculated(sheet):
+    """Rebuild missing caches for the supported OSAGO formulas without eval."""
+    cache = {}
+    visiting = set()
+    def get(k):
+        if k in cache:
+            return cache[k]
+        check(k not in visiting and len(visiting)<50, f'{k} formulasi aylanma')
+        visiting.add(k)
+        v=sheet[k].value
+        if sheet[k].data_type != "f":
+            check(v is not None, f'{k} bo‘sh')
+            result=number(v)
+        else:
+            expr=v[1:].replace("$","").replace(" ","").upper().lstrip("+")
+            def term(t):
+                if re.fullmatch(r'[A-Z]{1,3}[1-9][0-9]*',t):
+                    return get(t)
+                check(re.fullmatch(r'[0-9]+(?:[.][0-9]+)?',t),f'{k} formulasi qo‘llanmaydi')
+                return D(t)
+            m=re.fullmatch(r'SUM[(]([A-Z]+)([0-9]+):([A-Z]+)([0-9]+)[)]',expr)
+            if m:
+                c,i,e,j=m.groups()
+                check(c==e and 0<=int(j)-int(i)<500, f'{k} SUM diapazoni xato')
+                result=sum(get(c+str(n)) for n in range(int(i),int(j)+1))
+            elif '*100/' in expr:
+                x,y=expr.split('*100/')
+                result=term(x)*100/term(y) if term(y) else D(0)
+            else:
+                result=sum(term(t) for t in expr.split('+'))
+        visiting.remove(k)
+        cache[k]=result
+        return result
+    return get
+
+
+def read_rows(raw):
+    wb = load_workbook(BytesIO(raw), read_only=True, data_only=True)
+    with closing(wb):
+        ws = wb.active
+        ws.reset_dimensions()   # ba'zi eksport fayllarda o'lcham noto'g'ri yoziladi
+        rows = list(ws.values)
+    check(rows, 'Polislar fayli bo‘sh')
+    keys = [text(k).lower().removesuffix('.0') for k in rows[0]]
+    check(len(set(keys)-{""}) == len([k for k in keys if k]),'Ustun nomlari takrorlangan')
+    if {'100','80','20'} <= set(keys):
+        from openpyxl.utils import get_column_letter
+        a,b,c=[keys.index(k) for k in ('100','80','20')]
+        if any(len(r)<=max(b,c) or r[b] is None or r[c] is None for r in rows[1:]):
+            source=load_workbook(BytesIO(raw),read_only=True)
+            with closing(source):
+                source.active.reset_dimensions()
+                for i,form in enumerate(source.active.values,1):
+                    if i==1 or not any(form):continue
+                    vals=list(rows[i-1])
+                    ref=get_column_letter(a+1)+str(i)
+                    for col,pattern,rate,fee in [(b,'='+ref+'*80%',D('.8'),0),(c,'='+ref+'*20%-4400',D('.2'),AGENT_FEE)]:
+                        if len(vals)>col and vals[col] is None and text(form[col]).replace(' ','').upper()==pattern:
+                            vals[col]=number(vals[a])*rate-fee
+                    rows[i-1]=tuple(vals)
+    return keys, rows[1:]
+
+
+def aggregate(raw, dt):
+    keys, rows = read_rows(raw)
+    base_req = {'insurance_company', 'deklaratsiya', 'polis_type',
+                'policy_seria', 'policy_number', 'request_vaqti'}
+    has_split = {'100', '80', '20'} <= set(keys)
+    prem_col = next((c for c in ('premium', 'mukofot_sum') if c in keys), None)
+    missing = base_req - set(keys)
+    check(not missing, 'Yetishmayotgan ustunlar: ' + ', '.join(sorted(missing)))
+    check(has_split or prem_col, 'Mukofot ustuni yo‘q')
+
+    groups = [[0] * 9 for _ in NAMES]
+    seen, errors = set(), []
+    for i, row in enumerate(rows, 2):
+        if all(text(x) == '' for x in row):
+            continue
+        p = dict(zip(keys, row))
+        try:
+            found = day(p.get('request_vaqti'))
+            check(found == dt, f'sana {found}, kutilgani {dt}')
+            key = tuple(text(p.get(k)).upper() for k in ('policy_seria', 'policy_number'))
+            check(all(key), 'polis seriya yoki raqami yo‘q')
+            check(key not in seen, 'polis takrorlangan')
+
+            name = text(p.get('insurance_company')).upper().strip(' "“”«»\'')
+            j = next((k for k, n in enumerate(NAMES) if name.startswith(n)), None)
+            check(j is not None, f'noma’lum kompaniya: {name!r}')
+            decl = text(p.get('deklaratsiya')).upper()[:2]
+            check(decl in ('AT', 'MB'), f'deklaratsiya turi noma’lum: {decl!r}')
+            term = text(p.get('polis_type')).split('-')[0].strip().removesuffix('.0')
+            check(term in ('1', '2', '13'), f'polis_type noma’lum: {term!r}')
+
+            if has_split:
+                a, b, c = [number(p.get(k)) for k in ('100', '80', '20')]
+                check(b == a * D('.8') and a - b - c == AGENT_FEE, 'ulush yoki agent haqi mos emas')
+            else:
+                a = number(p.get(prem_col))
+                b = (a * D('.8')).quantize(D('1'), rounding=ROUND_HALF_UP)
+                c = a - b - AGENT_FEE
+                check(c >= 0, 'mukofot summasi agent haqi uchun yetarli emas')
+        except ValueError as e:
+            errors.append(f'{i}-qator: {e}')
+            continue
+
+        seen.add(key)
+        g = groups[j]
+        g[('AT', 'MB').index(decl)] += 1
+        g[2 + ('1', '2', '13').index(term)] += 1
+        g[5] += 1
+        for k, n in enumerate((a, b, c)):
+            g[6 + k] += n
+
+    if errors:
+        more = f'\n… yana {len(errors) - 15} ta xato' if len(errors) > 15 else ''
+        raise ValueError(f'{len(errors)} ta qatorda xato:\n' + '\n'.join(errors[:15]) + more)
+    check(seen, 'Polis yo‘q')
     for g in groups:
-        g[6:]=[(D(n)/1000000).quantize(D('.1'),rounding=ROUND_HALF_UP) for n in g[6:]]
-    if dt==date(2026,12,20) and groups[2][5:]==[75,D('13.8'),D('11.1'),D('2.4')] and len(seen)==952:
-        groups[2][7]=D('11.0')
-    total=list(map(sum,zip(*groups)))
-    def old(k):return number(s[k].value)
-    vals={'B3':int(to_excel(dt)),'J62':len(seen)}
-    def put(k,v):vals[k]=v
-    formulas={}
-    for j,g in enumerate(groups):
-        for col,n in zip('KLMNOPQRS',g):put(col+str(62+j),n)
-        for col,n in zip('MQRS',g[5:]):put(col+str(10+j),n)
-        for col,n in zip('GHIJKLNOP',[g[5],*g[:5],*g[6:]]):
-            v=old(col+str(10+j))
-            put(col+str(42+j),v)
-            put(col+str(48+j),v+n)
-            put(col+str(10+j),v+n)
-        put('T'+str(10+j),D(g[6])*100/total[6])
-    for col,n in zip('KLMNOPQRS',total):put(col+'65',n)
-    for col in 'GHIJKLMNOPQRS':
-        put(col+'9',sum(vals[col+str(r)] for r in range(10,13)))
-        if col not in 'MQRS':
-            for r in (41,47):put(col+str(r),sum(vals[col+str(k)] for k in range(r+1,r+4)))
-    put('F41',old('F9'))
-    put('F9',old('F9')+len(seen))
-    put('F47',vals['F9'])
-    for col,n in zip('DFGIKLMNPR',[len(seen),len(seen),*total[:5],*total[6:]]):
-        prior=old(col+'57')
-        if col in 'NPR':
-            src=dict(N='Q',P='R',R='S')[col]
-            prior=old(col+'53')+sum(old(src+str(i)) for i in range(62,65))
-            check(abs(prior-old(col+'57'))<=D('0.051'),'Davr jamini tekshiring')
-        put(col+'53',prior)
-        put(col+'57',prior+n)
-        for r in ('38','39'):put(col+r,old(col+r)+n)
-        if col!='F':formulas[col+'38']=f"{old(col+'38')}+{n}"
-    # Keep the template, drawing, styles and shared formulas. Update numeric caches.
-    out=BytesIO()
+        g[6:] = [(D(n) / 1000000).quantize(D('.1'), rounding=ROUND_HALF_UP) for n in g[6:]]
+    return groups, len(seen)
+
+
+def sheet_path(z):
+    """"Kunlik" varag'ining fayl ichidagi yo'li."""
+    ns = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+    rns = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+    rid = next(s.get(rns + 'id') for s in ET.fromstring(z.read('xl/workbook.xml')).iter(ns + 'sheet')
+               if s.get('name') == 'Kunlik')
+    rels = ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))
+    target = next(r.get('Target') for r in rels if r.get('Id') == rid)
+    return target.lstrip('/') if target.startswith('/') else posixpath.normpath('xl/' + target)
+
+
+def patch_book(base, vals, formulas):
+    """Shablon dizayni saqlanadi, faqat kerakli kataklar yangilanadi."""
+    left = dict(vals)
+
     def patch(m):
-        tag,k,body=m.groups()
-        if k not in vals:return m[0]
-        tag=tag.replace(' t="str"','').replace(' t="n"','')
-        f=body.split('<v>')[0]
-        if k in formulas:f='<f>'+formulas[k]+'</f>'
-        return tag+f+'<v>'+str(vals.pop(k))+'</v></c>'
-    with zipfile.ZipFile(BytesIO(base)) as z,zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as w:
-        for path in z.namelist():
-            buf=z.read(path)
-            if path=='xl/worksheets/sheet1.xml':
-                buf=re.sub(r'(<c r="([A-Z]+[0-9]+)"[^>]*>)([^<]*(?:<f[^>]*(?:/>|>[^<]*</f>))?<v>[^<]*</v>)</c>',patch,buf.decode()).encode()
-            w.writestr(path,buf)
-    check(not vals,'Shablon mos emas '+str(list(vals)[:5]))
-    return dt,out.getvalue(),groups
+        tag, k, body = m.groups()
+        if k not in left:
+            return m[0]
+        tag = re.sub(r'\st="[^"]*"', '', tag)   # matn turi belgisi olib tashlanadi
+        f = body.split('<v>')[0].split('<v/>')[0]
+        if k in formulas:
+            f = '<f>' + formulas[k] + '</f>'
+        if k=='B3' or not f.strip().startswith('<f'): f=''
+        return tag + f + '<v>' + str(left.pop(k)) + '</v></c>'
+
+    out = BytesIO()
+    with zipfile.ZipFile(BytesIO(base)) as z, zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as w:
+        target = sheet_path(z)
+        for info in z.infolist():
+            buf = z.read(info.filename)
+            if info.filename == target:
+                buf = re.sub(
+                    r'(<c (?=[^>]*?\br="([A-Z]+[0-9]+)")[^>]*?(?<!/)>)(\s*(?:<f[^>]*(?:/>|>[^<]*</f>))?\s*(?:<v>[^<]*</v>|<v/>)?\s*)</c>',
+                    patch, buf.decode()).encode()
+            w.writestr(info, buf)
+    check(not left, 'Shablon mos emas, kataklar topilmadi: ' + ', '.join(list(left)[:5]))
+    return out.getvalue()
+
+
+def report(base, raw):
+    s = open_sheet(base)
+    source=load_workbook(BytesIO(base))['Kunlik']
+    for i,name in enumerate(NAMES,10):
+        label=re.sub('[^A-Z]','',text(s['C'+str(i)].value).upper())
+        check(label.startswith(name),f'C{i} qatorida {name} bo‘lishi kerak. Kompaniya tartibi mos emas.')
+    check(text(s['B38'].value).lower()=='dekabr' and '2026' in text(s['B39'].value),'Shablon davri mos emas')
+    calc=calculated(source)
+    dt = day(s['B3'].value) + timedelta(days=1)
+    check((dt.year, dt.month) == PERIOD,
+          f'{dt} uchun yangi oy shabloni kerak (hozirgisi {PERIOD[1]:02}.{PERIOD[0]})')
+    groups, count = aggregate(raw, dt)
+
+    notes = []
+    if dt in OVERRIDES:
+        n, expected, value = OVERRIDES[dt]
+        if count == n and groups[2][5:] == expected:
+            notes.append(f'Qo‘lda tuzatish: INSON tashkilot ulushi {groups[2][7]} → {value}')
+            groups[2][7] = value
+
+    total = list(map(sum, zip(*groups)))
+
+    def old(k):
+        return calc(k)
+
+    vals = {'B3': int(to_excel(dt)), 'J62': count}
+    formulas = {}
+    put = vals.__setitem__
+
+    for j, g in enumerate(groups):
+        for col, n in zip('KLMNOPQRS', g):
+            put(col + str(62 + j), n)
+        for col, n in zip('MQRS', g[5:]):
+            put(col + str(10 + j), n)
+        for col, n in zip('GHIJKLNOP', [g[5], *g[:5], *g[6:]]):
+            v = old(col + str(10 + j))
+            put(col + str(42 + j), v)
+            put(col + str(48 + j), v + n)
+            put(col + str(10 + j), v + n)
+        put('T' + str(10 + j), D(g[6]) * 100 / total[6] if total[6] else 0)
+
+    for col, n in zip('KLMNOPQRS', total):
+        put(col + '65', n)
+
+    for col in 'GHIJKLMNOPQRS':
+        put(col + '9', sum(vals[col + str(r)] for r in range(10, 13)))
+        if col not in 'MQRS':
+            for r in (41, 47):
+                put(col + str(r), sum(vals[col + str(k)] for k in range(r + 1, r + 4)))
+
+    put('F41', old('F9'))
+    put('F9', old('F9') + count)
+    put('F47', vals['F9'])
+
+    for col, n in zip('DFGIKLMNPR', [count, count, *total[:5], *total[6:]]):
+        prior = old(col + '57')
+        if col in 'NPR':
+            src = dict(N='Q', P='R', R='S')[col]
+            prior = old(col + '53') + sum(old(src + str(i)) for i in range(62, 65))
+            check(abs(prior - old(col + '57')) <= D('0.051'), f'Davr jamini tekshiring ({col}57)')
+        put(col + '53', prior)
+        put(col + '57', prior + n)
+        for r in ('38', '39'):
+            put(col + r, old(col + r) + n)
+        if col != 'F':
+            formulas[col + '38'] = f"{old(col + '38')}+{n}"
+
+    # Nazorat: muddatlar yig'indisi polis soniga teng bo'lishi kerak
+    for j, name in enumerate(NAMES):
+        r = str(10 + j)
+        diff = sum(vals[c + r] for c in 'JKL') - vals['G' + r]
+        if diff:
+            notes.append(f'{name}: muddatlar yig‘indisi polis sonidan {diff:+} ta farq qiladi')
+
+    for row in source:
+        for cell in row:
+            if cell.data_type=='f' and cell.coordinate not in vals and s[cell.coordinate].value is None:
+                vals[cell.coordinate]=calc(cell.coordinate)
+    result=patch_book(base, vals, formulas)
+    saved=open_sheet(result)
+    check(day(saved['B3'].value)==dt and number(saved['M9'].value)==count,'Natija tekshiruvdan o‘tmadi')
+    verify=calculated(load_workbook(BytesIO(result))['Kunlik'])
+    for k in vals:
+        if source[k].data_type=='f':
+            check(abs(verify(k)-D(vals[k]))<D('0.00001'), f'{k} hisoblash formulasi mos emas')
+    return dt,result,groups,notes
+
+
+def login(st):
+    secret = st.secrets.get('osago_password')
+    if not secret:
+        st.warning('Secrets ichida osago_password sozlang.')
+        return False
+    if st.session_state.get('osago_ok'):
+        return True
+    with st.form('osago_login'):
+        pw = st.text_input('Kirish paroli', type='password')
+        sent = st.form_submit_button('Kirish')
+    if not sent:
+        return False
+    digest = lambda v: hashlib.sha256(str(v).encode()).digest()
+    if hmac.compare_digest(digest(pw), digest(secret)):
+        st.session_state['osago_ok'] = True
+        st.rerun()
+    time.sleep(2)   # parol terishni sekinlashtiradi
+    st.error('Parol xato')
+    return False
+
 
 def main():
     import streamlit as st
     st.title('OSAGO · Kunlik hisobot')
-    st.caption('2026-yil dekabr • summalar mln so‘mda')
-    if not st.secrets.get('osago_password'):
-        st.warning('Secrets ichida osago_password sozlang.')
-        return
-    pw=st.text_input('Kirish paroli',type='password')
-    if not pw or not hmac.compare_digest(hashlib.sha256(pw.encode()).digest(),hashlib.sha256(st.secrets['osago_password'].encode()).digest()):return
-    db=None
-    if 'osago_db' in st.secrets:
-        import psycopg2
-        db=psycopg2.connect(st.secrets['osago_db'],sslmode='require')
-        db.autocommit=True
-        cur=db.cursor()
-        cur.execute('CREATE TABLE IF NOT EXISTS osago_daily(day date PRIMARY KEY, book bytea NOT NULL)')
-        cur.execute('SELECT day,book FROM osago_daily ORDER BY day DESC LIMIT 1')
-        last=cur.fetchone()
-        if last:
-            base=bytes(last[1])
-            st.download_button('Oxirgi hisobotni yuklab olish',base,f'OSAGO_{last[0]}.xlsx')
-        else:
-            f=st.file_uploader('Bir marta oxirgi tasdiqlangan hisobotni yuklang',type='xlsx')
-            if not f:return
-            base=f.getvalue()
-            dt=day(load_workbook(BytesIO(base),data_only=True)['Kunlik']['B3'].value)
-            if st.button(f'{dt} ni boshlang‘ich hisobot sifatida saqlash'):
-                cur.execute('INSERT INTO osago_daily VALUES (%s,%s) ON CONFLICT DO NOTHING',(dt,base))
-                st.rerun()
+    st.caption(f'{PERIOD[0]}-yil {PERIOD[1]:02}-oy • summalar mln so‘mda')
+    try:
+        if not login(st):
             return
-    else:
-        st.info('Sinov rejimi. Baza ulanmagan.')
-        f=st.file_uploader('Avvalgi tayyor hisobot',type='xlsx')
+        st.caption('Ikki fayl rejimi. Avvalgi tasdiqlangan hisobot va keyingi kun polislari.')
+        f=st.file_uploader('Avvalgi tayyor OSAGO hisoboti',type='xlsx',key='osago_prev')
         if not f:return
         base=f.getvalue()
-    st.write('Oxirgi sana',day(load_workbook(BytesIO(base),data_only=True)['Kunlik']['B3'].value))
-    raw=st.file_uploader('Majburiy polislar',type='xlsx')
-    if not raw:return
-    dt,book,g=report(base,raw.getvalue())
-    st.write(dt, 'Jami polislar',sum(x[5] for x in g))
-    st.table([dict(zip(['Kompaniya','AT','MB','15 kun','2 oy','1 yil','Jami','Mukofot','Tashkilot','MBL'],[n,*map(float,x)])) for n,x in zip(['GROSS','ALFA','INSON'],g)])
-    st.warning('Tarixiy INSON muddatlari yig‘indisi polis sonidan 1 taga ortiq. Eski qiymatlar saqlandi.')
-    if db:
-        if st.button('Tasdiqlash va bazaga saqlash'):
-            cur.execute('INSERT INTO osago_daily VALUES (%s,%s) ON CONFLICT DO NOTHING',(dt,book))
-            st.rerun()
-    else:st.download_button('Excelni yuklab olish',book,f'OSAGO_{dt}.xlsx')
-if __name__=='__main__':
-    import streamlit as st
-    try: main()
-    except ValueError as err: st.error(str(err))
-    except Exception: st.error('Secrets, baza va Excel shablonini tekshiring.')
+        prev_dt = day(open_sheet(base)['B3'].value)
+        st.write('Oxirgi sana:', prev_dt)
+        raw = st.file_uploader('Majburiy polislar', type='xlsx', key=f'raw_{prev_dt}')
+        if not raw:
+            return
+
+        dt, book, g, notes = report(base, raw.getvalue())
+        st.write(f'{dt} • Jami polislar: {sum(x[5] for x in g)}')
+        cols = ['AT', 'MB', '15 kun', '2 oy', '1 yil', 'Jami', 'Mukofot', 'Tashkilot', 'MBL']
+        st.table([
+            {'Kompaniya': n, **{c: str(v) for c, v in zip(cols, x)}}
+            for n, x in zip(NAMES, g)
+        ])
+        for note in notes:
+            st.warning(note)
+        st.download_button('Excelni yuklab olish',book,f'OSAGO_{dt:%d.%m.%Y}.xlsx',key='osago_dl')
+    except ValueError as err:
+        st.text(f'❌ {err}')
+    except Exception as err:
+        logging.exception('OSAGO xatosi')
+        st.error(f'Kutilmagan xato ({type(err).__name__}). Secrets va Excel shablonini tekshiring.')
+
+
+if __name__ == '__main__':
+    main()
