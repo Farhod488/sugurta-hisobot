@@ -53,8 +53,11 @@ tushum, osago_tab, kuzatuv_tab = st.tabs([
 def show(render):
     try:
         render()
-    except Exception:
+    except ValueError as err:
+        st.error(str(err))
+    except Exception as e:
         st.error("Bo‘lim yuklanmadi. Modul va Streamlit sozlamalarini tekshiring.")
+        st.exception(e)
 
 with osago_tab:
     import osago
