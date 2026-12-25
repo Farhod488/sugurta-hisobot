@@ -11,13 +11,6 @@ from openpyxl.utils.datetime import to_excel
 PERIOD = (2026, 12)          # shablon qaysi oy uchun
 AGENT_FEE = 4400
 NAMES = ['GROSS', 'ALFA', 'INSON']
-# Qo'lda tuzatishlar. Har biri ekranda ko'rsatiladi.
-# sana: (polis soni, INSON [jami, mukofot, tashkilot, MBL], yangi tashkilot ulushi)
-OVERRIDES = {
-    date(2026, 12, 20): (952, [75, D('13.8'), D('11.1'), D('2.4')], D('11.0')),
-}
-
-
 def check(ok, msg):
     if not ok:
         raise ValueError(msg)
@@ -163,7 +156,7 @@ def aggregate(raw, dt):
                 check(b == a * D('.8') and a - b - c == AGENT_FEE, 'ulush yoki agent haqi mos emas')
             else:
                 a = number(p.get(prem_col))
-                b = (a * D('.8')).quantize(D('1'), rounding=ROUND_HALF_UP)
+                b = a * D('.8')
                 c = a - b - AGENT_FEE
                 check(c >= 0, 'mukofot summasi agent haqi uchun yetarli emas')
         except ValueError as e:
@@ -183,7 +176,8 @@ def aggregate(raw, dt):
         raise ValueError(f'{len(errors)} ta qatorda xato:\n' + '\n'.join(errors[:15]) + more)
     check(seen, 'Polis yo‘q')
     for g in groups:
-        g[6:] = [(D(n) / 1000000).quantize(D('.1'), rounding=ROUND_HALF_UP) for n in g[6:]]
+        check(g[6] == g[7]+g[8]+AGENT_FEE*g[5], 'Agentlik haqi bilan jami mos emas')
+        g[6:] = [D(n)/D(1000000) for n in g[6:]]
     return groups, len(seen)
 
 
@@ -241,16 +235,13 @@ def report(base, raw):
     groups, count = aggregate(raw, dt)
 
     notes = []
-    if dt in OVERRIDES:
-        n, expected, value = OVERRIDES[dt]
-        if count == n and groups[2][5:] == expected:
-            notes.append(f'Qo‘lda tuzatish: INSON tashkilot ulushi {groups[2][7]} → {value}')
-            groups[2][7] = value
-
     total = list(map(sum, zip(*groups)))
 
     def old(k):
-        return calc(k)
+        value=calc(k)
+        # Remove only sub-tiyin numeric noise from Excel.
+        nearest=value.quantize(D('0.00000001'))
+        return nearest if abs(value-nearest)<D('0.000000001') else value
 
     vals = {'B3': int(to_excel(dt)), 'J62': count}
     formulas = {}
@@ -292,14 +283,14 @@ def report(base, raw):
         for r in ('38', '39'):
             put(col + r, old(col + r) + n)
         if col != 'F':
-            formulas[col + '38'] = f"{old(col + '38')}+{n}"
+            formulas[col + '38'] = f"{old(col + '38'):f}+{n:f}" 
 
     # Nazorat: muddatlar yig'indisi polis soniga teng bo'lishi kerak
     for j, name in enumerate(NAMES):
         r = str(10 + j)
         diff = sum(vals[c + r] for c in 'JKL') - vals['G' + r]
         if diff:
-            notes.append(f'{name}: muddatlar yig‘indisi polis sonidan {diff:+} ta farq qiladi')
+            notes.append(f'{name}: muddatlar yig‘indisi polis sonidan {diff:+.0f} ta farq qiladi')
 
     for row in source:
         for cell in row:
@@ -336,14 +327,21 @@ def login(st):
     return False
 
 
+def portal_ok(st):
+    import hmac, time
+    secret = st.secrets.get('portal_password', '')
+    if not isinstance(secret, str) or len(secret)<16:
+        return False
+    expected=hmac.digest(secret.encode(),b'portal-session','sha256')
+    return st.session_state.get('_ticket')==expected and 0<=time.time()-st.session_state.get('_active',0)<=900
+
 def main():
     import streamlit as st
-    st.title('OSAGO · Kunlik hisobot · v3.1')
-    st.caption(f'{PERIOD[0]}-yil {PERIOD[1]:02}-oy • summalar mln so‘mda')
+    st.title('OSAGO · Kunlik hisobot')
     try:
-        if not login(st):
+        if not portal_ok(st) and not login(st):
             return
-        st.caption('Ikki fayl rejimi. Avvalgi tasdiqlangan hisobot va keyingi kun polislari.')
+        st.caption('Avvalgi hisobot va bir kunlik majburiy polislarni tanlang. Summalar mln so‘mda.')
         f=st.file_uploader('Avvalgi tayyor OSAGO hisoboti',type='xlsx',key='osago_prev')
         if not f:return
         base=f.getvalue()
@@ -360,6 +358,10 @@ def main():
             {'Kompaniya': n, **{c: str(v) for c, v in zip(cols, x)}}
             for n, x in zip(NAMES, g)
         ])
+        totals = list(map(sum,zip(*g)))
+        st.caption('Aniq kunlik summalar • so‘m')
+        st.write(dict(zip(['Mukofot','Tashkilot','MBL','Agentlik haqi'],
+            [format(v*1000000,',.2f') for v in totals[6:]]+[str(AGENT_FEE*totals[5])])))
         for note in notes:
             st.warning(note)
         st.download_button('Excelni yuklab olish',book,f'OSAGO_{dt:%d.%m.%Y}.xlsx',key='osago_dl')
@@ -385,7 +387,7 @@ def local():
         raw=choose("2. Yangi majburiy polislar")
         if not raw:return
         dt,book,groups,notes=report(Path(base).read_bytes(),Path(raw).read_bytes())
-        messagebox.showinfo('OSAGO v3.1',f'{dt:%d.%m.%Y} • {sum(g[5] for g in groups)} ta polis'+chr(10)+chr(10).join(notes))
+        messagebox.showinfo('OSAGO v4.0',f'{dt:%d.%m.%Y} • {sum(g[5] for g in groups)} ta polis'+chr(10)+chr(10).join(notes))
         target=filedialog.asksaveasfilename(initialfile=f'OSAGO_{dt:%d.%m.%Y}.xlsx',defaultextension=".xlsx")
         if target:
             with open(target,'xb') as file:file.write(book)
