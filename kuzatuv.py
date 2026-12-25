@@ -118,19 +118,28 @@ def report(base,raw):
     require(stamp(load_workbook(BytesIO(result)))==dt,'Sana saqlanmadi.')
     return dt,result,totals
 
+def portal_ok(st):
+    import hmac, time
+    secret = st.secrets.get('portal_password', '')
+    if not isinstance(secret, str) or len(secret)<16:
+        return False
+    expected=hmac.digest(secret.encode(),b'portal-session','sha256')
+    return st.session_state.get('_ticket')==expected and 0<=time.time()-st.session_state.get('_active',0)<=900
+
 def main():
     import streamlit as st
-    st.subheader('KUZATUV · Dekabr 2026')
+    st.subheader('KUZATUV · Kunlik hisobot')
     try:
-        pw=st.secrets.get('kuzatuv_password') or st.secrets.get('osago_password')
-        if not pw:
-            st.warning('Secrets ichida kuzatuv_password ni sozlang.')
-            return
-        entry=st.text_input('KUZATUV paroli',type='password',key='kuz_pw')
-        if not entry:return
-        if not hmac.compare_digest(entry.encode(),pw.encode()):
-            st.error('Parol mos kelmadi.')
-            return
+        if not portal_ok(st):
+            pw=st.secrets.get('kuzatuv_password') or st.secrets.get('osago_password')
+            if not pw:
+                st.warning('Secrets ichida kuzatuv_password ni sozlang.')
+                return
+            entry=st.text_input('KUZATUV paroli',type='password',key='kuz_pw')
+            if not entry:return
+            if not hmac.compare_digest(entry.encode(),pw.encode()):
+                st.error('Parol mos kelmadi.')
+                return
         url=st.secrets.get('kuzatuv_db') or st.secrets.get('osago_db')
         if url:
             import psycopg2
@@ -143,7 +152,7 @@ def main():
             last=query('SELECT day,book FROM kuzatuv_daily ORDER BY day DESC LIMIT 1')
         else:
             last=None
-            st.info('Sinov rejimi. Baza ulanmagan. Har safar avvalgi hisobot ham kerak.')
+            st.caption('Avvalgi hisobot va bir kunlik kafolat polislarini tanlang.')
         if last:
             base=bytes(last[1])
             st.download_button('Oxirgi hisobot',base,f'KUZATUV_{last[0]}.xlsx',key='kuz_last')
