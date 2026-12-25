@@ -143,9 +143,4 @@ def start():
     state['_active']=now
     if st.sidebar.button('Chiqish',key='portal_out'):
         state.clear()
-        st.rerun()
-    mode=st.radio('Ish bo‘limi',['Hisobotlar','Oylik jamlanma'],horizontal=True,key='portal_mode')
-    if mode=='Oylik jamlanma':
-        try:monthly(st)
-        except Exception:st.error('Tayyor 2026-yil shabloni, hisoblangan kataklar yoki baza ulanishini tekshiring.')
-        st.stop()
+        st.rerun() 
