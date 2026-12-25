@@ -48,7 +48,8 @@ def _format_period(d_start: date, d_end: date) -> str:
 
 def _file_key(uploaded) -> str:
     """Yuklangan fayl uchun barqaror kalit (yangi fayl -> yangi kalit)."""
-    return f"{uploaded.name}_{uploaded.size}"
+    import hashlib
+    return hashlib.sha256(uploaded.getvalue()).hexdigest()
 
 
 def _save_upload(uploaded, folder: Path, preferred_name: str) -> Path | None:
@@ -130,6 +131,65 @@ def _show_tushum_results(current_period: str | None) -> None:
         )
 
 
+def _daily_upload(f, osago):
+    from io import BytesIO
+    from decimal import Decimal
+    from openpyxl import load_workbook, Workbook
+    if f is None:
+        return None
+    b = load_workbook(BytesIO(f.getvalue()), data_only=True, read_only=True)
+    try:
+        s = b["Kunlik"] if "Kunlik" in b.sheetnames else b.worksheets[0]
+        grid = list(s.iter_rows(max_row=23, max_col=19, values_only=True))
+        def cell(c, r):
+            return grid[r-1][ord(c)-65]
+        def jami(c):
+            return str(cell(c,9)).strip().lower().startswith("jami")
+        if not jami("B") and not jami("C"):
+            if cell("A1") is None and cell("A2") is None:
+                raise ValueError("Excel shakli tanilmadi. Kunlik yoki 5 ustunli jadvalni tanlang.")
+            return f
+        if not jami("C" if osago else "B"):
+            raise ValueError("OSAGO va KUZATUV fayllari joyini tekshiring.")
+        cols = "MQRS" if osago else "JKLM"
+        out = Workbook()
+        w = out.active
+        w.append(["Kompaniya","Polis","Mukofot","Tashkilot","MBL"])
+        def number(c,r):
+            try:
+                n = Decimal(str(cell(c,r)).replace(" ","").replace(",","."))
+                if not n.is_finite() or n<0:
+                    raise ValueError
+                return n
+            except Exception:
+                raise ValueError(f"{c}{r} soni o‘qilmadi. Excelda qayta hisoblab saqlang.")
+        count = 0
+        for r in range(10,13 if osago else 23):
+            name = str(cell("C",r) or "").strip()
+            if not name:
+                raise ValueError(f"C{r} da kompaniya nomi yo‘q.")
+            if all(str(cell(c,r)).strip() in ("-","–","—") for c in cols):
+                continue
+            n,*amounts = [number(c,r) for c in cols]
+            if n!=int(n):
+                raise ValueError("Polis soni butun bo‘lishi kerak.")
+            count += int(n)
+            w.append([name,int(n),*[float((v*1000000).quantize(Decimal("0.01"))) for v in amounts]])
+        if count!=number(cols[0],9) or not count:
+            raise ValueError("Kunlik polislar jami mos emas yoki nol.")
+        if osago:
+            st.warning("OSAGO kunlik summalari Excelda yaxlitlangan bo‘lishi mumkin. Ulushlarni asl ma’lumot bilan solishtiring.")
+        st.caption(("OSAGO" if osago else "KUZATUV") + f" • Kunlik ustunlar olindi. Jami {count} ta polis. Davrni tekshiring.")
+        data = BytesIO()
+        out.save(data)
+        data.name = f.name
+        data.size = len(data.getvalue())
+        data.seek(0)
+        return data
+    finally:
+        b.close()
+
+
 def render_tushum_tab() -> None:
     st.subheader("Отчёты Тушум (DOCX)")
     st.caption(
@@ -169,6 +229,13 @@ def render_tushum_tab() -> None:
         osa_pdf = st.file_uploader("OSAGO PDF (абз. 8)", type=["pdf"], key="osa_pdf")
         osa_xlsx = st.file_uploader("OSAGO Excel (абз. 9)", type=["xlsx"], key="osa_xlsx")
 
+    try:
+        kuz_xlsx = _daily_upload(kuz_xlsx, False)
+        osa_xlsx = _daily_upload(osa_xlsx, True)
+    except Exception as exc:
+        st.error(f"Excelni tekshiring. {exc}")
+        return
+
     inspector_labels = {item.label_ru: item for item in Inspector}
     selected_label = st.radio(
         "Тип отчёта",
@@ -192,6 +259,9 @@ def render_tushum_tab() -> None:
         st.error(f"Не удалось прочитать Excel: {exc}")
         return
 
+    if (kuz_xlsx and not kuz_names) or (osa_xlsx and not osa_names):
+        st.error("Excelda kompaniyalar topilmadi. Fayl shaklini tekshiring.")
+        return
     if kuz_names or osa_names:
         st.markdown("#### Назначение компаний")
         st.caption(
