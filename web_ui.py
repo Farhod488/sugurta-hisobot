@@ -190,6 +190,13 @@ def _daily_upload(f, osago):
         b.close()
 
 
+def _move_company(current, other):
+    state = st.session_state
+    chosen = set(state[current])
+    state[other] = [n for n in state[other] if n not in chosen]
+    state.pop("tushum_results", None)
+
+
 def render_tushum_tab() -> None:
     st.subheader("Отчёты Тушум (DOCX)")
     st.caption(
@@ -230,6 +237,7 @@ def render_tushum_tab() -> None:
         osa_xlsx = st.file_uploader("OSAGO Excel (абз. 9)", type=["xlsx"], key="osa_xlsx")
 
     try:
+        keys = tuple(_file_key(f) if f is not None else "" for f in (kuz_xlsx,osa_xlsx,kuz_pdf,osa_pdf))
         kuz_xlsx = _daily_upload(kuz_xlsx, False)
         osa_xlsx = _daily_upload(osa_xlsx, True)
     except Exception as exc:
@@ -262,40 +270,47 @@ def render_tushum_tab() -> None:
     if (kuz_xlsx and not kuz_names) or (osa_xlsx and not osa_names):
         st.error("Excelda kompaniyalar topilmadi. Fayl shaklini tekshiring.")
         return
+    files = dict(kuz_pdf=kuz_pdf, osa_pdf=osa_pdf, kuz_xlsx=kuz_xlsx, osa_xlsx=osa_xlsx)
+    signature = (tuple(selected_dates) if isinstance(selected_dates,(tuple,list)) else selected_dates, keys)
+    state = st.session_state
+    if state.get("tush_inputs") != signature:
+        state["tush_inputs"] = signature
+        state.pop("tushum_results", None)
+        state.pop("tush_all_doc", None)
+    general = next(i for i in Inspector if i not in PERSONAL_INSPECTORS)
     if kuz_names or osa_names:
-        st.markdown("#### Назначение компаний")
-        st.caption(
-            "Хамракулов всегда берёт итог по всем компаниям Excel. "
-            "Ниже — только Арипов и Абдимуродов."
-        )
-        for item in PERSONAL_INSPECTORS:
-            st.markdown(f"**{item.label_ru}**")
-            cols = st.columns(2)
-            with cols[0]:
-                if kuz_names:
-                    defaults = default_selected_names(kuz_names, item, source="kuzatuv")
-                    kuz_assign[item] = st.multiselect(
-                        "KUZATUV",
-                        kuz_names,
-                        default=defaults,
-                        key=f"kuz_{item.value}_{_file_key(kuz_xlsx)}",
-                    )
-                else:
-                    st.caption("KUZATUV Excel не загружен")
-                    kuz_assign[item] = []
-            with cols[1]:
-                if osa_names:
-                    defaults = default_selected_names(osa_names, item, source="osago")
-                    osa_assign[item] = st.multiselect(
-                        "OSAGO",
-                        osa_names,
-                        default=defaults,
-                        key=f"osa_{item.value}_{_file_key(osa_xlsx)}",
-                    )
-                else:
-                    st.caption("OSAGO Excel не загружен")
-                    osa_assign[item] = []
+        st.markdown("#### Kompaniyalarni taqsimlash")
+        st.caption("Kompaniyani boshqa xodimga tanlasangiz, avvalgi xodimdan olinadi. × bilan tanlovni bekor qiling.")
+        for index, source, names, assign in [(0,"kuzatuv",kuz_names,kuz_assign),(1,"osago",osa_names,osa_assign)]:
+            if not names:
+                continue
+            if len(set(names)) != len(names):
+                st.error("Takroriy kompaniya nomi bor. Excelni tekshiring.")
+                return
+            st.markdown("**"+source.upper()+"**")
+            pair = ("tush_"+source+keys[index]+"_a","tush_"+source+keys[index]+"_b")
+            for j,item in enumerate(PERSONAL_INSPECTORS):
+                if pair[j] not in state:
+                    defaults = default_selected_names(names,item,source=source)
+                    state[pair[j]] = [n for n in defaults if n not in state.get(pair[1-j],[])]
+            for j,col in enumerate(st.columns(2)):
+                item = PERSONAL_INSPECTORS[j]
+                assign[item] = col.multiselect(item.label_ru,names,key=pair[j],
+                    on_change=_move_company,args=(pair[j],pair[1-j]))
+            assign[general] = list(names)
+            free = [n for n in names if not any(n in assign[i] for i in PERSONAL_INSPECTORS)]
+            if free:
+                st.caption("Faqat B. Xamraqulov jamisida: "+", ".join(free))
 
+    if period and any(files.values()) and TEMPLATES_DIR.exists():
+        st.markdown("**B. Xamraqulov · Barcha kompaniyalar**")
+        st.caption(f"KUZATUV: {len(kuz_names)} ta • OSAGO: {len(osa_names)} ta")
+        if not state.get("tush_all_doc"):
+            state["tush_all_doc"] = _generate_tushum([general],period,files,
+                {general:list(kuz_names)}, {general:list(osa_names)})
+        for name,data in state.get("tush_all_doc") or []:
+            st.download_button("B. Xamraqulov · Word faylini yuklash",data,file_name=name,
+                               mime=DOCX_MIME,key="tush_general_doc")
     gen_one, gen_all = st.columns(2)
     do_one = gen_one.button("Сформировать отчёт", type="primary", use_container_width=True)
     do_all = gen_all.button(
