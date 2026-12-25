@@ -53,9 +53,17 @@ def report(base,raw):
     expected=stamp(book)+timedelta(days=1)
     require(dt==expected,'Kutilgan sana '+expected.strftime('%d.%m.%Y'))
     require((dt.year,dt.month)==(2026,12),'Yangi davr shabloni kerak.')
-    require(s['B41'].value=='Dekabr' and sum(s[f'D{i}'].value for i in range(10,23))==758,'Shablon yoki depozitlar o‘zgargan.')
+    require(str(s['B41'].value).strip()=='Dekabr','B41 da Dekabr topilmadi.')
+    deps=[]
+    for i in range(10,23):
+        val=s[f'D{i}'].value
+        require(isinstance(val,(float,int)) and val>=0,f'D{i} depozitini son ko‘rinishida kiriting.')
+        deps.append(D(str(val)))
+    total=sum(deps)
+    require(total>0 and not any(deps[9:]),'Depozitlar yoki faol tashkilotlar ro‘yxatini tekshiring.')
     totals=list(map(sum,zip(*groups)))
-    x,y={},{}
+    x,y={'D9':total},{'E8':total}
+    for j,v in enumerate(deps[:9]):y[f'E{9+j}']=v
     def put(data,row,cols,items):
         for col,value in zip(cols,items):data[col+str(row)]=value
     def old(key):return D(str(s[key].value))
@@ -68,7 +76,7 @@ def report(base,raw):
         # Original yordamchi formulalarning ko‘rsatiladigan natijalari
         put(y,i-1,'RSTU',[u+v for u,v in zip(acc,g)])
         pct=g[1]*100/totals[1]
-        dep=old('D'+str(i))*100/758
+        dep=old('D'+str(i))*100/total
         put(x,i,'ENOP',[dep,pct,int(dep>pct),pct-dep])
         put(y,i-1,'FO',[dep,pct])
     sums=[sum(x[k+str(i)] if i<19 else old(k+str(i)) for i in range(10,23)) for k in 'FGHI']
@@ -89,6 +97,12 @@ def report(base,raw):
                 return re.sub(r' t="[^"]+"','',tag)[:-1]+' t="inlineStr"><is><t>'+dt.strftime('%d.%m.%Y-yil')+'</t></is></c>'
             if key not in data:return m[0]
             v=data.pop(key)
+            if key==('D9' if first else 'E8'):
+                body='<f>'+('SUM(D10:D22)' if first else 'SUM(E9:E21)')+'</f>'
+            elif key in ([f'E{i}' for i in range(10,19)] if first else [f'F{i}' for i in range(9,18)]):
+                body='<f>'+('D' if first else 'E')+key[1:]+'*100/'+('$D$9' if first else '$E$8')+'</f>'
+            elif not first and key.startswith('E') and 9<=int(key[1:])<=17:
+                body=''
             return re.sub(r' t="[^"]+"','',tag)+body.split('<v>')[0]+'<v>'+str(v)+'</v></c>'
         xml=re.sub(r'(<c r="([A-Z]+[0-9]+)"[^>]*?(?<!/)>)((?:(?!</c>).)*?)</c>',patch,buf.decode(),flags=re.S)
         require(not data,'Kataklar mos kelmadi '+str(list(data)[:4]))
@@ -147,6 +161,8 @@ def main():
         f=st.file_uploader('Bir kunlik kafolat-polislar',type='xlsx',key='kuz_'+str(prev))
         if not f:return
         dt,data,t=report(base,f.getvalue())
+        view=load_workbook(BytesIO(data),data_only=True).worksheets[0]
+        st.write('XALQ depoziti',view['D12'].value,'• Jami depozit',view['D9'].value)
         st.write(f'{dt:%d.%m.%Y} · {t[0]} ta polis')
         st.write(f'Mukofot {t[1]:.4f} • Tashkilotlar {t[2]:.4f} • MBL {t[3]:.4f} mln so‘m')
         st.download_button('KUZATUV Excelni yuklash',data,f'KUZATUV_{dt:%d.%m.%Y}.xlsx',key='kuz_download')
